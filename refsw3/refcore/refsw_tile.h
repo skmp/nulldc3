@@ -299,5 +299,7 @@ void RenderObjectList(RenderMode render_mode, pvr32addr_t base, taRECT* rect);
 void RenderCORE();
 void Hackpresent();
 void ClearFpuCache();
+// K-OWN, the TSP's set-up store (refsw_tile.cpp): emptied at a render's start
+void KownRenderStart();
 
 }   // namespace refcore

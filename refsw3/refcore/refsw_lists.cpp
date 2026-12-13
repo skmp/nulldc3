@@ -571,6 +571,7 @@ void RenderCORE() {
     bool prevWrittenOut = false;        // the entry before this one was written out to the framebuffer
     bool havePrev = false;              // there was an entry before this one
     int prevTileX = 0, prevTileY = 0;   // its tile
+    KownRenderStart();                  // the TSP's set-up store is empty at a render's start (K-OWN)
     do {
         auto step = ReadRegionArrayEntry(base, &entry);
         if (logAll && !rendlog_tiles.empty()) {

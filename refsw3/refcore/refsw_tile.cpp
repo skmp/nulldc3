@@ -313,6 +313,102 @@ static int SpanSort(const Span* spans, int n, u16* order)
     return out;
 }
 
+// K-OWN: the offset colour a bump map without the offset bit is lit by, and the TSP's set-up store that decides when
+// it is taken (dreamcast-tests/pvr-tests/timemeas REPORT.md "D19 (c)", "D20 (1)" and "D20 (1), second probe": TM_D19,
+// TM_D20, TM_D20B; tables_d19.txt, tables_d20.txt, tables_d20b.txt). The TSP sets a primitive up (its planes) before
+// it shades a run of it, unless it still holds that set-up; the colour travels with the set-ups, not the pixels:
+//   - the register: one last-offset-colour register (kownReg), written at each SET-UP, in the queue order of the
+//     runs (the span sorter's), of a textured primitive with the offset bit (palette, 565, ...; a bump map with the
+//     offset bit too), with the set-up's last vertex offset colour as sent, all four channels (for a Gouraud
+//     triangle the last vertex of that triangle: each triangle of a strip is its own set-up). Hits, untextured
+//     primitives (with the offset bit too) and readers write nothing (D20B W565, NUNT, BOW, FULL, LAST; D20 A1B1).
+//   - a reader (a bump map without the offset bit; here every primitive that is not a writer and reads the offset
+//     colour) copies the register at each of its own set-ups and uses that copy until it is set up again: a hit uses
+//     the copy of the set-up it hits (D20 A1B1: no shading order gives the console's readers).
+//   - kept: a primitive whose ISP/TSP word, as the TSP reads it from the parameters, does not have the cache bypass
+//     bit (bit 21; the background: ISP_BACKGND_T's), and SPAN_SORT_CFG bit 16 (the TSP cache bypassed) clear. The
+//     TA sets that bit on every polygon whose tiles are one tile (refsw3-ta Commit, "the single-tile bit"; ta-probe
+//     s7_*, s6_*), so a primitive the TA made is kept iff a vertex reaches the next tile: x >= the tile's x + 32.0
+//     or y >= its y + 32.0, every class (D20B K30, the ERV rule: 1278 of 1278 reader lines; a reader ending at
+//     x 29 / 30 or on line 30 is not kept, one whose right edge is at x 31.75 is not kept although it covers column
+//     31: the vertices, binned to tiles, not the pixels; the vertex test itself and the bit give the same pixels in
+//     every D19 / D20 / D20B scene). The bit is the state the TSP has, so it is the one taken here: where the two
+//     part (a polygon past the screen's last tile column or row, binned into it; the bit landing in another word
+//     when TA_ISP_CURRENT lags; parameters not written by a TA) the bit decides. A kept primitive is looked up in the
+//     store: 16 entries keyed by the tag and the volume, filled in queue order, a miss evicting the oldest fill, a
+//     hit not refreshing its entry (FIFO); the background holds an entry like any other (D20B v 0 / v 12: 16 FIFO
+//     603 of 608 sort-off lines, 128 of 128 at 0x101; 15 / 17 entries, LRU, NRU, a background with no entry miss
+//     lines). The store is kept across the region array entries of a tile (T6: "consistent"; D20B scene 75, whose
+//     5 lines no policy explained: its first entry, the background alone, fills the background's entry before W's,
+//     so the background is evicted on line 27 and W on line 28, as the console has it).
+//   - not kept: a run is a set-up unless the run looked up just before it, of any primitive (kept ones and the
+//     background included), was its own (D20B LTN 1 with kept keys: palettes L2 n1-3, L4 n1; the drains of D20
+//     scenes 18 / 35). Whether one key or more is remembered changes no pixel (a set-up again with nothing looked up
+//     in between copies the same register); it is kept as measured.
+// Not probed, chosen here (flagged): the store is kept across the tiles of a render too and emptied at a render's
+// start (every probe is one tile: a kept reader found again in a later tile uses the copy it took in an earlier
+// one); the register is kept across tiles, renders and resets as before (offspersist); a run that needs both
+// volumes looks volume 0 up first, and a not-kept key is found again only from the last key looked up of its own
+// volume.
+static Color kownReg = { 0 };       // the last-offset-colour register
+static Color kownRead[2];           // the copy this span's pixels read, per volume (InVolume)
+static constexpr int KownStoreN = 16;
+struct KownKey {
+    parameter_tag_t tag;
+    u32 vsel;
+    bool operator==(const KownKey& o) const { return tag == o.tag && vsel == o.vsel; }
+};
+struct KownEntry {
+    KownKey key;
+    Color copy;
+    bool valid;
+};
+static KownEntry kownStore[KownStoreN];
+static int kownNext;                // the entry the next miss fills (the oldest fill)
+static KownEntry kownLast[2];       // the last key looked up, per volume, and its copy
+
+void KownRenderStart()
+{
+    for (auto& e : kownStore)
+        e.valid = false;
+    kownNext = 0;
+    kownLast[0].valid = kownLast[1].valid = false;
+}
+
+// a run of the primitive `t` that needs volume vsel: a hit or a set-up, and the copy the run's pixels read
+static void KownLookup(const FpuEntry& entry, ISP_BACKGND_T_type t, u32 vsel)
+{
+    const KownKey key = { t.full, vsel };
+    const bool kept = !(SPAN_SORT_CFG & 0x10000) && !t.cache_bypass;
+    int hit = -1;
+    bool setup;
+    if (kept) {
+        for (int i = 0; i < KownStoreN; i++)
+            if (kownStore[i].valid && kownStore[i].key == key)
+                hit = i;
+        setup = hit < 0;
+    } else {
+        setup = !(kownLast[vsel].valid && kownLast[vsel].key == key);
+    }
+    Color copy;
+    if (setup) {
+        copy = kownReg;                     // a reader's copy, taken before
+        if (entry.params.isp.Texture && entry.params.isp.Offset) {
+            for (int i = 0; i < 4; i++)
+                kownReg.bgra[i] = (u8)entry.ips.Ofs[vsel][i].fallback;
+        }
+        if (kept) {
+            kownStore[kownNext] = { key, copy, true };
+            kownNext = (kownNext + 1) % KownStoreN;
+        }
+    } else {
+        copy = kept ? kownStore[hit].copy : kownLast[vsel].copy;
+    }
+    kownLast[vsel] = { key, copy, true };
+    kownRead[vsel] = copy;
+    RENDLOG("KOWN: %08X %d %s %s %08X reg %08X", t.full, vsel, kept ? "kept" : "transient", setup ? "setup" : "hit", copy.raw, kownReg.raw);
+}
+
 // Render to ACCUM from TAG buffer
 // TAG holds references to trianes, ACCUM is the tile framebuffer
 template<RenderMode rm>
@@ -334,6 +430,20 @@ void RenderParamTags(int tileX, int tileY) {
         const int y = span.y;
         PlaneStepper3::SpanStart = span.x;
         RENDLOG("SPAN: %d %d %d %08X %d", y, span.x, span.len, span.tag, (int)rm);
+        {
+            // the run's look-ups in the set-up store (K-OWN, above): each volume its pixels use, volume 0 first
+            ISP_BACKGND_T_type t { .full = span.tag };
+            bool need[2] = { false, false };
+            for (int x = span.x; x < span.x + span.len; x++) {
+                const bool volHit = (stencilBuffer[y * 32 + x] & 0b001) == 0b001;
+                const bool inVol = volHit && t.shadow && rm != RM_PUNCHTHROUGH_PASS0 && rm != RM_PUNCHTHROUGH_PASSN;
+                need[inVol ? 1 : 0] = true;
+            }
+            const auto& Entry = GetFpuEntry(&rect, rm, t);
+            for (u32 v = 0; v < 2; v++)
+                if (need[v])
+                    KownLookup(Entry, t, v);
+        }
         for (int x = span.x; x < span.x + span.len; x++) {
             auto index = y * 32 + x;
             ISP_BACKGND_T_type t { .full = span.tag };
@@ -1887,12 +1997,12 @@ using TextureFilter_fp = decltype(&TextureFilter<0,0,0,0,0,0>);
 // Implement the full texture/shade pipeline for a pixel
 
 // The offset colour the core keeps (found by purist): a bump map without the offset bit is lit by it. It is the last
-// vertex's offset colour, as it was sent, of the last primitive with the offset bit the TSP shaded, in the TSP's
-// order (span sorter), across tiles, renders and core resets; about zero after the console was switched on
-// (dreamcast-tests/pvr-tests/offspersist: 293 of 299 cells and more on every page; a Gouraud, flat, SupSample or
-// bump-map setter all the same; a reader shaded before its tile's setter reads the tile before's). Decal,
-// modulate and vertex fog without the offset bit do not read it (page 10).
-static Color offsKept = { 0 };
+// vertex's offset colour, as it was sent, of a primitive with the offset bit, across tiles, renders and core resets;
+// about zero after the console was switched on (dreamcast-tests/pvr-tests/offspersist: 293 of 299 cells and more on
+// every page; a Gouraud, flat, SupSample or bump-map setter all the same; a reader shaded before its tile's setter
+// reads the tile before's). Decal, modulate and vertex fog without the offset bit do not read it (page 10). Which
+// primitive's, and when it is taken: K-OWN (KownLookup, above RenderParamTags): the register written at the set-ups
+// of the primitives with the offset bit, a reader's copy taken at its own set-ups (kownRead, for this run).
 template<bool pp_UseAlpha, bool pp_Texture, bool pp_Offset, bool pp_ColorClamp, u32 pp_FogCtrl, bool pp_CheapShadows>
 static bool PixelFlush_tsp(const FpuEntry *entry, PixPos p, const pvrfp::Fp& W, bool InVolume, u32 index, TextureFetch_fp fetch, TextureFilter_fp filter, ColorCombiner_fp combiner, BlendingUnit_fp blending)
 {
@@ -1992,7 +2102,7 @@ static bool PixelFlush_tsp(const FpuEntry *entry, PixPos p, const pvrfp::Fp& W, 
         return c;
     };
 
-    Color offs = offsKept;      // this pixel's offset colour (without the offset bit: the kept one, for a bump map)
+    Color offs = kownRead[InVolume ? 1 : 0];    // this pixel's offset colour (without the offset bit: the copy of K-OWN its set-up took)
     if (pp_Texture) {
         if (dump_textures) {
 
@@ -2012,7 +2122,6 @@ static bool PixelFlush_tsp(const FpuEntry *entry, PixPos p, const pvrfp::Fp& W, 
         }
         if (pp_Offset) {
             offs = bump ? bumpLight() : InterpolateOffs<pp_CheapShadows>(entry->ips.Ofs[InVolume ? 1 : 0], p, W, InVolume);
-            offsKept = bumpLight();
         }
     }
 
